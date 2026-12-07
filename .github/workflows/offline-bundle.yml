@@ -1,0 +1,172 @@
+# Gói MỌI THỨ cần để build rusty-teams (Windows x64) offline trong Docker vào 1 artifact .zip:
+#   src/                     mã nguồn + vendored-crates/ (cargo vendor, gồm cả tools/onnxruntime-dll)
+#                            + .cargo/config.toml trỏ vào đó + scripts/build-windows-offline.sh
+#   deps/libwebrtc/          libwebrtc đúng bản webrtc-sys cần            -> LK_CUSTOM_WEBRTC
+#   deps/ort-cache/          onnxruntime mà ort-sys đã tải (cache)        -> ORT_CACHE_DIR
+#   deps/fxc-headers/ + deps/fxc-replay.sh
+#                            shader gpui đã biên dịch bằng fxc.exe thật   -> GPUI_FXC_PATH
+#   offline-env.sh, BUNDLE-INFO.txt
+#
+# Không đoán URL/phiên bản: job build thật trên src/ đã vendor (cargo --offline), build script tự tải
+# libwebrtc/onnxruntime đúng bản, fxc.exe biên dịch shader, rồi nhặt đúng các kết quả đó vào bundle.
+# Trong Docker:  source offline-env.sh && cd src && bash scripts/build-windows-offline.sh crates/app teams
+name: Offline bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Cargo package cần build (cargo build -p)
+        default: app
+      toolchain:
+        description: Rust toolchain, nên trùng bản trong Docker (vd 1.86.0)
+        default: stable
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      PKG: ${{ inputs.package }}
+    steps:
+      # Giữ LF: runner Windows mặc định đổi sang CRLF, script .sh sẽ hỏng trong Docker Linux.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.toolchain }}
+
+      # rusty-teams: fxc.exe, gpui-pre-windows đã patch, onnxruntime.dll (tải cache ort-sys).
+      - if: hashFiles('.github/actions/setup-windows/action.yml') != ''
+        uses: ./.github/actions/setup-windows
+
+      - name: Stage source + cargo vendor
+        run: |
+          set -euo pipefail
+          B="$(cygpath -m "$RUNNER_TEMP/bundle")"
+          mkdir -p "$B/src" "$B/deps"
+          echo "B=$B" >> "$GITHUB_ENV"
+          tar --exclude=./.git --exclude=./target --exclude=./tools/onnxruntime-dll/target -cf - . | tar -xf - -C "$B/src"
+          cd "$B/src"
+          sync=(); [ ! -f tools/onnxruntime-dll/Cargo.toml ] || sync=(--sync tools/onnxruntime-dll/Cargo.toml)
+          # Không truyền patch gpui ở đây: Docker cần gpui-pre-windows gốc trong vendored-crates.
+          # Repo đã có thư mục vendor/ nên crate được vendor vào vendored-crates/.
+          tmp="$(mktemp)"
+          cargo vendor "${sync[@]}" vendored-crates > "$tmp"
+          mkdir -p .cargo
+          { echo; cat "$tmp"; } >> .cargo/config.toml
+          cp Cargo.lock "$RUNNER_TEMP/Cargo.lock.orig"
+
+      # Build thật từ src/ đã vendor: chứng minh vendored-crates đủ (--offline), để build script tải
+      # libwebrtc đúng bản và fxc.exe biên dịch shader. Patch gpui chỉ dùng cho bản build Windows này.
+      - name: Build offline from the bundle
+        run: |
+          set -euo pipefail
+          cd "$B/src"
+          if [ -f tools/onnxruntime-dll/Cargo.toml ]; then
+            (cd tools/onnxruntime-dll && CARGO_TARGET_DIR="$RUNNER_TEMP/target-ort" RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --offline)
+          fi
+          cfg=(); [ -z "${GPUI_PRE_WINDOWS_PATCHED:-}" ] || cfg=(--config "patch.crates-io.gpui-pre-windows.path=\"$GPUI_PRE_WINDOWS_PATCHED\"")
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build -p "$PKG" --release --offline "${cfg[@]}"
+          # Patch gpui làm Cargo.lock đổi nguồn gpui-pre-windows; Docker cần bản gốc.
+          cp "$RUNNER_TEMP/Cargo.lock.orig" Cargo.lock
+
+      - name: Collect libwebrtc, ort cache, fxc headers
+        run: |
+          set -euo pipefail
+          T="$(cygpath -u "$RUNNER_TEMP/target")"
+          L="$(cygpath -u "$LOCALAPPDATA")"
+          env_sh="$B/offline-env.sh"
+          cat > "$env_sh" <<'EOF'
+          # Dùng: source offline-env.sh && cd src && bash scripts/build-windows-offline.sh crates/app teams
+          # KHÔNG đặt CARGO_NET_OFFLINE=true: ort-sys thấy biến này sẽ bỏ qua cả cache onnxruntime.
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          EOF
+
+          w="$(find "$T" "$L" -type f -ipath '*/lib/webrtc.lib' 2>/dev/null | head -n1 || true)"
+          if [ -n "$w" ]; then
+            cp -r "$(dirname "$(dirname "$w")")" "$B/deps/libwebrtc"
+            echo "export LK_CUSTOM_WEBRTC=\"\$HERE/deps/libwebrtc\"" >> "$env_sh"
+          else
+            echo "::warning::Không thấy webrtc.lib, bundle thiếu libwebrtc"
+          fi
+
+          # ort-sys lưu bản tải về ở <cache>/dfbin/<target>/<hash>; cùng target nên Docker dùng lại được.
+          if [ -d "$L/ort.pyke.io/dfbin" ]; then
+            mkdir -p "$B/deps/ort-cache"
+            cp -r "$L/ort.pyke.io/dfbin" "$B/deps/ort-cache/"
+            echo "export ORT_CACHE_DIR=\"\$HERE/deps/ort-cache\"" >> "$env_sh"
+          else
+            echo "::notice::Không thấy cache ort-sys (repo này có thể không dùng ort)"
+          fi
+
+          # Docker Linux không có fxc.exe: giữ header shader do fxc.exe thật sinh ra, fxc-replay.sh chép lại.
+          hdrs=("$T"/release/build/gpui-pre-windows-*/out/*_[vp]s.h)
+          if [ -f "${hdrs[0]}" ]; then
+            mkdir -p "$B/deps/fxc-headers"
+            cp "${hdrs[@]}" "$B/deps/fxc-headers/"
+            cat > "$B/deps/fxc-replay.sh" <<'EOF'
+          #!/usr/bin/env bash
+          # Thay fxc.exe khi build trong Docker: chép header shader đã biên dịch bằng fxc.exe thật trên GitHub Actions.
+          set -euo pipefail
+          here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          while (($#)); do
+            if [ "$1" = /Fh ]; then cp "$here/fxc-headers/$(basename "$2")" "$2"; exit 0; fi
+            shift
+          done
+          echo "fxc-replay: thiếu /Fh" >&2
+          exit 1
+          EOF
+            { echo "chmod +x \"\$HERE/deps/fxc-replay.sh\""; echo "export GPUI_FXC_PATH=\"\$HERE/deps/fxc-replay.sh\""; } >> "$env_sh"
+          else
+            echo "::notice::Không thấy header shader của gpui-pre-windows"
+          fi
+
+          # build-windows.sh ghi đè GPUI_FXC_PATH bằng fxc-wsl.sh (cần WSL): bản offline cho phép đặt từ ngoài.
+          if [ -f "$B/src/scripts/build-windows.sh" ]; then
+            # shellcheck disable=SC2016  # $repoRoot phải ghi nguyên văn vào script
+            sed 's|^export GPUI_FXC_PATH=.*|export GPUI_FXC_PATH="${GPUI_FXC_PATH:-$repoRoot/scripts/fxc-wsl.sh}"|' \
+              "$B/src/scripts/build-windows.sh" > "$B/src/scripts/build-windows-offline.sh"
+            grep -q 'GPUI_FXC_PATH:-' "$B/src/scripts/build-windows-offline.sh"
+          fi
+
+          {
+            echo "commit:      $GITHUB_SHA ($GITHUB_REF_NAME)"
+            echo "package:     $PKG"
+            (cd "$B/src" && rustc -V && cargo -V)
+            echo "libwebrtc:   ${w:-KHONG THAY}"
+            echo "fxc headers: ${#hdrs[@]}"
+            echo
+            echo "Build offline trong Docker (image cần sẵn cargo-xwin + cache MSVC/SDK của xwin, clang, mold, python3, patch):"
+            echo "  docker run --rm --network none -v \"\$PWD:/work\" -w /work rust-win-builder:local bash -c \\"
+            echo "    'source offline-env.sh && cd src && bash scripts/build-windows-offline.sh crates/$PKG teams'"
+            echo
+            du -sh "$B"/src/vendored-crates "$B"/deps/* 2>/dev/null || true
+          } > "$B/BUNDLE-INFO.txt"
+          { echo '```'; cat "$B/BUNDLE-INFO.txt" "$env_sh"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # include-hidden-files: bắt buộc, nếu không sẽ mất .cargo/config.toml và mọi .cargo-checksum.json.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: offline-bundle-${{ inputs.package }}-windows-x64
+          path: ${{ runner.temp }}/bundle
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+      # Kèm luôn .exe vừa build (artifact riêng, nhỏ).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exe-${{ inputs.package }}-windows-x64
+          path: ${{ runner.temp }}/target/release/*.exe
+          if-no-files-found: ignore
+          retention-days: 3
